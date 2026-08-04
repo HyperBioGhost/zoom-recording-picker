@@ -1,0 +1,44 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Parse check
+        run: node --check zoom-recording-picker.user.js
+
+      - name: Metadata block is intact
+        run: |
+          set -euo pipefail
+          for key in name namespace version description match run-at grant downloadURL updateURL; do
+            grep -q "^// @${key}\b" zoom-recording-picker.user.js \
+              || { echo "::error::missing @${key} in the metadata block"; exit 1; }
+          done
+
+      - name: Version was bumped
+        # Auto-update only fires on a higher @version, so a behaviour change
+        # shipped without a bump reaches nobody. Warn rather than fail: docs
+        # and workflow commits legitimately leave the version alone.
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          ver() { git show "$1:zoom-recording-picker.user.js" 2>/dev/null \
+                    | sed -n 's|^// @version *||p' | head -1; }
+          base=$(ver "origin/${{ github.base_ref }}")
+          head=$(sed -n 's|^// @version *||p' zoom-recording-picker.user.js | head -1)
+          echo "base=${base:-none} head=${head:-none}"
+          if [ -n "${base:-}" ] && [ "$base" = "$head" ] \
+             && ! git diff --quiet "origin/${{ github.base_ref }}" -- zoom-recording-picker.user.js; then
+            echo "::warning::the script changed but @version is still ${head} — bump it or nobody auto-updates"
+          fi
