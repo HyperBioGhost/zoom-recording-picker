@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zoom Recording — Pick What You Download
 // @namespace    zoom-recording-picker
-// @version      3.6.0
+// @version      3.6.1
 // @description  Hijacks Zoom's "Download (N files)" button and opens a picker instead: every file described in plain English, with its own download button.
 // @author       HyperBioGhost
 // @license      MIT
@@ -55,8 +55,17 @@
    *   2. a Zoom recording filename anywhere in the URL
    *   3. a media/text file extension on a Zoom-ish host
    * =================================================================== */
+  /* Every extension Zoom ships in a recording. One list, because it used to
+   * be spelled out in five places and had already drifted — the copy that
+   * adopted filenames from Zoom's API was missing json and csv, so a polls
+   * file never picked up its real name. */
+  const MEDIA_EXT = 'mp4|m4v|mov|m4a|mp3|vtt|srt|txt|json|csv';
+  const NAME_TAIL = new RegExp(`\\.(?:${MEDIA_EXT})$`, 'i');
+
   const PATH_HINT = /\/rec\/(?:download|webhook_download|archive_download|archive\/download|play\/download)\//i;
-  const NAME_HINT = /(?:GMT\d{8}-\d{6}|recording|zoom_?\d)[^/?#]*\.(?:mp4|m4v|mov|m4a|mp3|vtt|srt|txt|json|csv)/i;
+  const NAME_HINT = new RegExp(`(?:GMT\\d{8}-\\d{6}|recording|zoom_?\\d)[^/?#]*\\.(?:${MEDIA_EXT})`, 'i');
+  // Deliberately narrower than MEDIA_EXT: an extension alone is weak evidence,
+  // so only playable media earns a match on it, never .txt/.json/.csv.
   const EXT_HINT  = /\.(?:mp4|m4v|mov|m4a|mp3|vtt|srt)(?:$|[?#])/i;
   const ZOOM_HOST = /(?:^|\.)(?:zoom\.us|zoom\.com|zoomgov\.com)$/i;
   const NOT_MEDIA = /\/(?:static|assets|css|js|img|image|icon|font|analytics|log|beacon|metric)\//i;
@@ -65,15 +74,32 @@
   // The endpoint that returns the authoritative file list for a recording.
   const API_INFO  = /\/nws\/recording\/[\d.]+\/play\/info\//i;
 
+  /**
+   * decodeURIComponent throws URIError on a stray or truncated percent sign,
+   * and such URLs are ordinary here: Zoom builds filenames from meeting
+   * topics, so one meeting called "Q3 100% Review" was enough. The throw was
+   * escaping through capture() into Zoom's own click handler — which skipped
+   * our preventDefault and let all five files download, the exact thing this
+   * script exists to stop. Undecoded text is a fine fallback: every caller
+   * only ever pattern-matches the result.
+   */
+  function safeDecode(s) {
+    const str = String(s);
+    try { return decodeURIComponent(str); } catch { return str; }
+  }
+
   function isDownloadUrl(u) {
     let url;
     try { url = new URL(String(u), location.href); } catch { return false; }
-    const full = decodeURIComponent(url.href);
+    const full = safeDecode(url.href);
     if (NOT_MEDIA.test(url.pathname)) return false;
     if (API_MEDIA.test(url.pathname)) return true;
     if (PATH_HINT.test(url.pathname)) return true;
     if (NAME_HINT.test(full)) return true;
-    if (EXT_HINT.test(url.pathname) && (ZOOM_HOST.test(url.hostname) || /zoom/i.test(url.hostname))) return true;
+    // ZOOM_HOST is the whole test: it already requires the literal "zoom", so
+    // the loose /zoom/i alternative it used to sit beside made it unreachable
+    // and let ssrweb.zoom.us.evil.com through.
+    if (EXT_HINT.test(url.pathname) && ZOOM_HOST.test(url.hostname)) return true;
     return false;
   }
 
@@ -115,6 +141,8 @@
    * re-fetches the same URL endlessly — so the list filled with near
    * identical lines and the array grew without bound. Collapse repeats of
    * the same file+source into a single row with a count. */
+  const SIGHT_MAX = 220;
+  let sightDropped = 0;        // surfaced in the panel; silence here reads as "saw everything"
   const sightIndex = new Map();
   function note(url, source, matched) {
     const s = String(url).slice(0, 400);
@@ -123,7 +151,7 @@
     catch { k = source + '|' + s; }
     const prev = sightIndex.get(k);
     if (prev) { prev.n++; return; }
-    if (sightings.length > 220) return;
+    if (sightings.length >= SIGHT_MAX) { sightDropped++; return; }
     const rec = { url: s, source, matched, n: 1 };
     sightIndex.set(k, rec);
     sightings.push(rec);
@@ -186,7 +214,7 @@
   }
 
   function kindFromUrl(url) {
-    const h = decodeURIComponent(String(url)).toLowerCase();
+    const h = safeDecode(url).toLowerCase();
     if (h.includes('shared_screen_with_speaker_view_cc')) return 'cc';
     if (h.includes('shared_screen_with_speaker_view'))    return 'composite';
     if (h.includes('shared_screen_with_gallery_view'))    return 'gvo';
@@ -211,10 +239,10 @@
   function nameFromUrl(url) {
     try {
       const u = new URL(String(url), location.href);
-      const m = NAME_HINT.exec(decodeURIComponent(u.href));
+      const m = NAME_HINT.exec(safeDecode(u.href));
       if (m) return m[0].split('/').pop();
-      const last = decodeURIComponent(u.pathname).split('/').filter(Boolean).pop() || '';
-      if (/\.(mp4|m4v|mov|m4a|mp3|vtt|srt|txt|json|csv)$/i.test(last)) return last;
+      const last = safeDecode(u.pathname).split('/').filter(Boolean).pop() || '';
+      if (NAME_TAIL.test(last)) return last;
     } catch {}
     return '';
   }
@@ -252,13 +280,24 @@
     if (n) return 'name:' + n.toLowerCase();
     try {
       const u = new URL(url, location.href);
-      const p = decodeURIComponent(u.searchParams.get('path') || '');
+      const p = safeDecode(u.searchParams.get('path') || '');
       if (p) return 'path:' + p.toLowerCase();
       return 'url:' + u.origin + u.pathname;
     } catch { return 'url:' + url; }
   }
 
+  /**
+   * capture() runs inside our prototype patches, so anything it throws lands
+   * in the middle of Zoom's own code and can break the page. Only one caller
+   * used to wrap it. This wrapper makes that structurally impossible: a
+   * failure means "not a download", the patch forwards to Zoom untouched, and
+   * the worst case is one uncaught file rather than a broken recording page.
+   */
   function capture(rawUrl, source) {
+    try { return captureInner(rawUrl, source); } catch { return false; }
+  }
+
+  function captureInner(rawUrl, source) {
     if (!rawUrl) return false;
     let href;
     try { href = new URL(String(rawUrl), location.href).href; } catch { return false; }
@@ -369,6 +408,11 @@
     });
   }
 
+  /* Above this, a response body is not worth scanning: the info JSON is a few
+   * KB, and buffering a huge one just to regex it costs memory and main-thread
+   * time on a page that is also decoding video. */
+  const SCAN_MAX_BYTES = 4e6;
+
   // Passive sniffing — discovery only, never blocks.
   window.fetch = function (input) {
     const u = typeof input === 'string' ? input : (input && input.url);
@@ -376,7 +420,15 @@
     return origFetch.apply(this, arguments).then((res) => {
       try {
         const ct = res.headers.get('content-type') || '';
-        if (/json|text|html/i.test(ct)) res.clone().text().then(scanText).catch(() => {});
+        // The XHR path has always had this ceiling; this one did not, and would
+        // buffer an entire response of any size.
+        const len = parseInt(res.headers.get('content-length') || '', 10);
+        const tooBig = Number.isFinite(len) && len > SCAN_MAX_BYTES;
+        if (/json|text|html/i.test(ct) && !tooBig) {
+          res.clone().text()
+            .then((t) => { if (t.length <= SCAN_MAX_BYTES) scanText(t); })
+            .catch(() => {});
+        }
       } catch {}
       return res;
     });
@@ -394,7 +446,7 @@
     }
     this.addEventListener('load', () => {
       try {
-        if (typeof this.responseText !== 'string' || this.responseText.length > 4e6) return;
+        if (typeof this.responseText !== 'string' || this.responseText.length > SCAN_MAX_BYTES) return;
         // If this IS the info response, mine it properly rather than by regex.
         if (API_INFO.test(String(url))) {
           try { absorbInfoJson(JSON.parse(this.responseText)); } catch { scanText(this.responseText); }
@@ -434,7 +486,12 @@
 
     const a = t.closest('a[href]');
     if (a && isDownloadUrl(a.href)) {
+      if (letThrough) return;         // escape hatch armed: let Zoom do its thing
+      // preventDefault comes first, before any code that could throw. When a
+      // decode error used to escape from here the click fell through to Zoom
+      // and every file downloaded — the one outcome this script must prevent.
       e.preventDefault(); e.stopImmediatePropagation();
+      lastButton = a;                 // so the escape hatch has something to re-fire
       capture(a.href, 'your click');
       openModal();
       return;
@@ -466,11 +523,22 @@
    * ------------------------------------------------------------------- */
   function letZoomThrough() {
     if (!lastButton) return;
+    const target = lastButton;
     letThrough = true;
+    // Get out of the way: the user has asked for Zoom's own behaviour, so the
+    // picker should not sit over the top of it.
+    modalOpen = false;
     render();
-    try { origAnchorClick.call(lastButton); } catch {}
-    try { lastButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch {}
-    setTimeout(() => { letThrough = false; render(); }, 4000);
+    // Exactly one dispatch. This used to call the native click() *and* then
+    // dispatch a synthetic MouseEvent; since HTMLAnchorElement inherits click
+    // from HTMLElement, both landed on Zoom's handler and it could start two
+    // full sets of downloads.
+    try {
+      origAnchorClick.call(target);
+    } catch {
+      try { target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch {}
+    }
+    setTimeout(() => { letThrough = false; }, 4000);
   }
 
   /* ---------------------------------------------------------------------
@@ -555,7 +623,7 @@
       // A sibling filename in the same object is the best label we'll get.
       let localName = inheritedName;
       for (const k of Object.keys(node)) {
-        if (NAME_KEYS.test(k) && typeof node[k] === 'string' && /\.(mp4|m4v|mov|m4a|mp3|vtt|srt|txt)$/i.test(node[k])) {
+        if (NAME_KEYS.test(k) && typeof node[k] === 'string' && NAME_TAIL.test(node[k])) {
           localName = node[k];
         }
       }
@@ -591,9 +659,18 @@
    * whose response captured more URLs, which logged more sightings, which
    * re-rendered… the panel appeared to refresh a dozen times a second.
    *
-   * A forced refresh is now rate-limited: at most one query per 8 seconds
-   * however many times we're asked. The user's explicit "Refresh list from
-   * Zoom" button bypasses the limit, because that click is a real intent.
+   * A forced refresh is rate-limited: at most one query per 8 seconds however
+   * many times we're asked. Only genuinely user-initiated refreshes — the
+   * "Refresh list from Zoom" and "Ask Zoom for the list" buttons — skip the
+   * limit, because that click is a real intent.
+   *
+   * Two things were wrong with the earlier version of this. Every caller
+   * passed bypassCooldown, so the cooldown could never gate anything and the
+   * real protection was openModal()'s early return — the credited mechanism
+   * was not the working one. And `infoAsked` latched on the attempt but was
+   * never cleared on failure, so a single failed query permanently disabled
+   * the automatic path: boot's 20 retries over the next 30 seconds all
+   * returned early and the list stayed empty with no explanation.
    */
   const INFO_COOLDOWN_MS = 8000;
   let infoLastAsk = 0;
@@ -608,19 +685,31 @@
     infoAsked = true;
     infoLastAsk = now;
 
+    let pending = eps.length;
+    let anyOk = false;
+    // Re-arm the automatic path if every endpoint failed, so the retries that
+    // follow can actually try again instead of returning early forever.
+    const settle = (ok) => {
+      if (ok) anyOk = true;
+      if (--pending === 0 && !anyOk) infoAsked = false;
+    };
+
     eps.forEach((ep) => {
       GMX({
         method: 'GET', url: ep,
         headers: { Accept: 'application/json, text/plain, */*', 'X-Requested-With': 'XMLHttpRequest' },
         onload(res) {
           const body = res.responseText || '';
-          note(ep, 'zoom API', true);
+          const ok = res.status >= 200 && res.status < 300 && !!body;
+          note(ep, ok ? 'zoom API' : `zoom API (HTTP ${res.status})`, ok);
           let n = 0;
           try { n = absorbInfoJson(JSON.parse(body)); } catch { scanText(body); }
           if (!n) scanText(body);      // regex sweep as a backstop
+          settle(ok);
           scheduleRender();
         },
-        onerror() { note(ep, 'zoom API (failed)', false); },
+        onerror() { note(ep, 'zoom API (failed)', false); settle(false); },
+        ontimeout() { note(ep, 'zoom API (timed out)', false); settle(false); },
       });
     });
   }
@@ -644,7 +733,7 @@
         if (cd) {
           const star = /filename\*=(?:UTF-8'')?["']?([^"';\r\n]+)/i.exec(cd[1]);
           const plain = /filename=["']?([^"';\r\n]+)/i.exec(cd[1]);
-          const fn = star ? decodeURIComponent(star[1]) : (plain ? plain[1] : '');
+          const fn = star ? safeDecode(star[1]) : (plain ? plain[1] : '');
           if (fn) { rec.name = fn.trim().replace(/^["']|["']$/g, ''); classify(rec); }
         }
         const cr = /content-range:\s*bytes\s+\d+-\d+\/(\d+)/i.exec(h);
@@ -688,9 +777,17 @@
     } catch { return u; }
   }
 
-  function fallbackName(rec, i) {
+  /**
+   * Name for a file Zoom never told us the name of. Numbered by position in
+   * the visible list rather than by the global id counter, which keeps
+   * incrementing across refreshes and used to make the first file of a fresh
+   * list arrive as "07_Main_Recording.mp4".
+   */
+  function fallbackName(rec) {
     const ext = rec.group === 'video' ? 'mp4' : rec.group === 'audio' ? 'm4a' : 'txt';
-    return `${String((i || 0) + 1).padStart(2, '0')}_${rec.label.replace(/[^a-z0-9]+/gi, '_')}.${ext}`;
+    const pos = sorted().findIndex((r) => r.key === rec.key);
+    const n = (pos < 0 ? 0 : pos) + 1;
+    return `${String(n).padStart(2, '0')}_${rec.label.replace(/[^a-z0-9]+/gi, '_')}.${ext}`;
   }
 
   function saveBlob(blob, filename) {
@@ -727,7 +824,7 @@
   function downloadOne(rec) {
     if (rec.state === 'downloading') return;
     const url = toDownloadUrl(rec.url);
-    const name = rec.name || fallbackName(rec, rec.id - 1);
+    const name = rec.name || fallbackName(rec);
 
     rec.state = 'downloading';
     rec.canceled = false;
@@ -779,6 +876,48 @@
     xhrDownload(rec, url, name, '');
   }
 
+  /**
+   * Decide whether a finished response is really the file or an error page.
+   * Returns an explanation to show, or '' when the bytes look genuine.
+   *
+   * This used to reject anything under 1 KB as an expired link. Small text
+   * files are ordinary — a three-line chat log is ~120 bytes, a short VTT
+   * ~600 — so real files were refused with advice ("Refresh list from Zoom")
+   * that could never help, and only on this path: the GM_download route saved
+   * the same file without complaint.
+   *
+   * The probe already recorded the true size from Content-Range, so compare
+   * against that when we have it and fall back to a floor low enough to clear
+   * any legitimate text file but still catch an empty or truncated reply.
+   */
+  const TINY_FLOOR = 32;
+  const EXPIRED_ADVICE = 'Click “Refresh list from Zoom” below, then download again.';
+  function looksLikeErrorPage(blob, rec) {
+    if (!(blob instanceof Blob)) return 'Zoom returned nothing at all. Try “Open in tab”, then save from there.';
+    if (blob.size === 0) return `Zoom returned an empty file — the link has probably expired. ${EXPIRED_ADVICE}`;
+
+    // A size from the probe (read off Content-Range) is the strongest signal
+    // we have, so it decides on its own — both ways. Checking it only for
+    // rejection meant a complete small file could still be failed by the
+    // generic floor below, which is how a 1000-byte file that was genuinely
+    // 1000 bytes long got reported as expired.
+    if (rec.size > TINY_FLOOR) {
+      return blob.size < rec.size * 0.5
+        ? `Only ${fmtBytes(blob.size)} of ${fmtBytes(rec.size)} arrived — the link has probably expired. ${EXPIRED_ADVICE}`
+        : '';
+    }
+
+    // No size known: fall back to plausibility. Media can never be this
+    // small; text legitimately can, so it only has to clear the tiny floor.
+    if (rec.group !== 'text' && blob.size < 1024) {
+      return `Zoom returned no usable file — this link has expired. ${EXPIRED_ADVICE}`;
+    }
+    if (blob.size < TINY_FLOOR) {
+      return `Zoom returned an almost empty file — the link has probably expired. ${EXPIRED_ADVICE}`;
+    }
+    return '';
+  }
+
   /** Fetch bytes via GM_xmlhttpRequest (CORS-immune), then save as a blob. */
   function xhrDownload(rec, url, name, why) {
     if (!GMX) {
@@ -809,9 +948,10 @@
         if (rec.canceled) return;
         rec.abort = null;
         const blob = res.response;
-        if (!(blob instanceof Blob) || blob.size < 1024) {
+        const bad = looksLikeErrorPage(blob, rec);
+        if (bad) {
           rec.state = 'error';
-          rec.msg = 'Zoom returned no file — this link has expired. Click “Refresh list from Zoom” below, then download again.';
+          rec.msg = bad;
           render();
           return;
         }
@@ -974,13 +1114,19 @@
    * rebuild on each one. That was the flickering. When already open there is
    * nothing to do beyond a coalesced repaint.
    */
+  let lastFocus = null;             // where focus was before we took over
+
   function openModal() {
     if (modalOpen) { scheduleRender(); return; }
     modalOpen = true;
+    lastFocus = document.activeElement;
     askZoomForFileList(true, true);   // fresh list from Zoom's API on real open
     harvest(true);
     files.forEach(probe);
     render();
+    // After render, so the sheet exists. Focusing the sheet itself rather than
+    // a button avoids implying which action is the default.
+    try { if (ui && ui.sheet) ui.sheet.focus({ preventScroll: true }); } catch {}
   }
 
   /** Discard everything and re-query — for when cached links have expired. */
@@ -990,14 +1136,42 @@
     infoAsked = false;
     sightIndex.clear();
     sightings.length = 0;
+    sightDropped = 0;
+    // Not clearing rowEls: render() removes a row's node only while its entry
+    // is still in the map, so clearing it here would orphan every node.
     render();
     askZoomForFileList(true, true);   // explicit user intent — skip the cooldown
     harvest(true);
   }
-  function closeModal() { modalOpen = false; render(); }
+  function closeModal() {
+    modalOpen = false;
+    render();
+    // Hand focus back where it was, so keyboard users are not dumped at the
+    // top of Zoom's page.
+    try { if (lastFocus && lastFocus.focus) lastFocus.focus({ preventScroll: true }); } catch {}
+    lastFocus = null;
+  }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && modalOpen) { e.stopImmediatePropagation(); closeModal(); }
+    if (!modalOpen) return;
+    if (e.key === 'Escape') { e.stopImmediatePropagation(); closeModal(); return; }
+
+    // Keep Tab inside the picker. Without this, tabbing walks straight out of
+    // the sheet and into Zoom's page behind the scrim, which is invisible to
+    // the user and unreachable by mouse.
+    if (e.key !== 'Tab' || !ui || !ui.sheet) return;
+    const focusable = [...ui.sheet.querySelectorAll('button, [href], input, select, textarea, [tabindex]')]
+      .filter((el) => !el.disabled && el.tabIndex !== -1 && el.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    // activeElement is the host from outside a shadow root, so ask the root.
+    const active = root && root.activeElement;
+    if (e.shiftKey && (active === first || active === ui.sheet)) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault(); first.focus();
+    }
   }, true);
 
   const GROUP_ORDER = { video: 0, audio: 1, text: 2, unknown: 3 };
@@ -1042,6 +1216,13 @@
 
     const sheet = document.createElement('div');
     sheet.className = 'sheet';
+    // Dialog semantics: without these a screen reader announces nothing when
+    // the picker takes over the page. aria-labelledby points at the heading,
+    // which already says how many files were found.
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+    sheet.setAttribute('aria-labelledby', 'zrp-title');
+    sheet.tabIndex = -1;
 
     // ---------- header
     const head = document.createElement('header');
@@ -1049,11 +1230,13 @@
     hrow.className = 'hrow';
     const hl = document.createElement('div');
     const h1 = document.createElement('h1');
+    h1.id = 'zrp-title';
     const sub = document.createElement('p');
     sub.className = 'sub';
     hl.append(h1, sub);
     const x = document.createElement('button');
     x.className = 'x'; x.textContent = '×'; x.title = 'Close (Esc)';
+    x.setAttribute('aria-label', 'Close');
     x.onclick = closeModal;
     hrow.append(hl, x);
     head.appendChild(hrow);
@@ -1135,7 +1318,6 @@
   function buildRow(rec) {
     const el = document.createElement('div');
     el.className = 'item';
-    el.dataset.zrp = rec.id;
 
     const body = document.createElement('div');
     body.className = 'body';
@@ -1264,12 +1446,17 @@
 
     // ---------- footer
     setText(ui.diagLink, showDiag ? 'Hide what the script saw' : `What did the script see? (${sightings.length})`);
-    show(ui.ltLink, !!(recs.length && lastButton));
+    // Shown whenever there is something to re-fire — deliberately including
+    // the empty state, which is when it matters most. It used to require
+    // recs.length, so a user who caught nothing had no way back to Zoom's own
+    // behaviour, contradicting the promise that you are never worse off than
+    // before installing.
+    show(ui.ltLink, !!lastButton);
 
     // ---------- diagnostics: rebuild only when it changed
     show(ui.diag, showDiag);
     if (showDiag) {
-      const stamp = sightings.reduce((a, s) => a + s.n, 0) + sightings.length * 1e6;
+      const stamp = sightings.reduce((a, s) => a + s.n, 0) + sightings.length * 1e6 + sightDropped;
       if (ui.diagCount !== stamp) {
         ui.diagCount = stamp;
         const keepScroll = ui.diag.scrollTop;
@@ -1295,6 +1482,17 @@
             d2.append(tag, src, u);
             ui.diagBody.appendChild(d2);
           });
+          // Say so rather than quietly stopping: this list is what people paste
+          // into a bug report, and a truncated one that looks complete is worse
+          // than no list at all.
+          const shown = Math.min(sightings.length, 80);
+          if (shown < sightings.length || sightDropped) {
+            const f = document.createElement('div');
+            f.className = 'sight';
+            f.textContent = `Showing the ${shown} most recent of ${sightings.length} distinct URLs`
+              + (sightDropped ? `; ${sightDropped} further URLs were not recorded (list is full).` : '.');
+            ui.diagBody.appendChild(f);
+          }
         }
         ui.diag.scrollTop = keepScroll;
       }

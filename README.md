@@ -68,7 +68,7 @@ Concretely:
 - **Downloads through your userscript manager**, not the page. Zoom's media redirects to S3/CloudFront with no CORS headers, so an ordinary in-page fetch fails; `GM_download` runs outside that restriction. You get a real progress bar and the file lands in your normal downloads folder.
 - **Cancels cleanly.** While a file is downloading its button becomes a red **Cancel**, which aborts the transfer for real. Misclicked a 3 GB file? Stop it.
 - **Shows its work.** A collapsible "What did the script see?" panel lists every URL it noticed, whether it matched, and how many times it appeared. Useful when a file you expected isn't listed.
-- **Has an escape hatch.** A "let Zoom download everything" link re-fires the original button with all interception disabled, so you're never worse off than before installing.
+- **Has an escape hatch.** A "let Zoom download everything" link re-fires the original button with all interception disabled, so you're never worse off than before installing. It's offered whenever there's something to re-fire — including when the picker caught nothing at all, which is when you're most likely to want it.
 
 The UI lives in a shadow root with `all: initial`, so Zoom's stylesheets can't reach in and Zoom's page can't see it.
 
@@ -94,8 +94,10 @@ Check that the script is enabled for the page — Tampermonkey's toolbar icon sh
 **A file I know exists isn't in the list.**
 Open **What did the script see?** at the bottom of the panel. If the file's URL is there but marked as not matched, that's a detection gap — open an issue and paste the log. If the URL isn't there at all, Zoom didn't generate it; try **Ask Zoom for the list**, which queries Zoom's own file-list API directly.
 
-**A download fails or produces a tiny broken file.**
-Usually an expired token. Close the picker, reload the recording page, and click Download again to get fresh URLs. If it persists, use **Open in tab** on that row and save with your browser's own save dialog.
+**A download fails or says the link expired.**
+Usually a spent token. Click **Refresh list from Zoom** at the bottom of the panel, then download again. If that doesn't help, reload the recording page and click Download to get a fresh set of links. As a last resort use **Open in tab** on that row and save with your browser's own save dialog.
+
+Note that small files are legitimately small — a short chat log can be a couple of hundred bytes and a brief transcript under a kilobyte. Those are complete files, not failures.
 
 **I installed from a downloaded file and nothing happens.**
 Chrome refuses `file://` userscript installs unless you enable *Allow access to file URLs* on the Tampermonkey extension. Install from the link above instead — it avoids the problem entirely and gets you auto-updates.
